@@ -1,0 +1,45 @@
+#!/bin/bash
+# Keep family TVs on fixed-port adb (IP:5555) across reboots.
+# After a boot the ADB Keep helper on the TV turns Wireless debugging on (random TLS port, this host
+# is paired); this finds that TLS endpoint, switches adbd to tcpip 5555 and reconnects on the wired
+# IP. Devices: ~/.config/tv-adb-keep/devices ("SERIAL IP" per line). Runs from tv-adb-keep.timer.
+set -uo pipefail
+ADB=${ADB:-$HOME/.local/bin/adb}
+CONF=${TV_ADB_KEEP_DEVICES:-$HOME/.config/tv-adb-keep/devices}
+PORT=5555
+log() { echo "$*"; }
+
+up() { [ "$(timeout 8 "$ADB" -s "$1" get-state 2>/dev/null)" = device ]; }
+
+while read -r serial ip _; do
+  [ -z "${serial:-}" ] || [ "${serial:0:1}" = "#" ] && continue
+  target="$ip:$PORT"
+  up "$target" && continue
+  timeout 8 "$ADB" connect "$target" >/dev/null 2>&1
+  up "$target" && { log "$serial: reconnected $target"; continue; }
+
+  # Fixed port is down (reboot): look for the helper's wireless-debugging endpoint.
+  tls=$("$ADB" devices | awk -v p="adb-$serial-" 'index($1, p) == 1 && $1 ~ /_adb-tls-connect/ && $2 == "device" {print $1; exit}')
+  if [ -z "$tls" ]; then
+    ep=$(timeout 8 "$ADB" mdns services 2>/dev/null | awk -v p="adb-$serial-" 'index($1, p) == 1 && $2 ~ /_adb-tls-connect/ {print $3; exit}')
+    [ -n "$ep" ] && timeout 8 "$ADB" connect "$ep" >/dev/null 2>&1 && up "$ep" && tls=$ep
+  fi
+  if [ -z "$tls" ]; then
+    log "$serial: unreachable (no $target, no wireless-debugging endpoint)"
+    continue
+  fi
+  timeout 15 "$ADB" -s "$tls" tcpip "$PORT" >/dev/null 2>&1
+  for _ in 1 2 3 4 5 6; do
+    sleep 5
+    timeout 8 "$ADB" connect "$target" >/dev/null 2>&1
+    up "$target" && break
+  done
+  if up "$target"; then
+    log "$serial: switched $tls -> $target"
+  else
+    # The wired IP may have changed: try whatever the TV advertises for fixed-port adb.
+    for alt in $(timeout 8 "$ADB" mdns services 2>/dev/null | awk -v n="adb-$serial" '$1 == n && $2 ~ /_adb\._tcp/ {print $3}'); do
+      timeout 8 "$ADB" connect "$alt" >/dev/null 2>&1 && up "$alt" && { log "$serial: switched to $alt (not $target; update $CONF)"; break; }
+    done
+  fi
+done < "$CONF"

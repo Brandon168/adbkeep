@@ -1,0 +1,128 @@
+package com.sev.adbkeep;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.provider.Settings;
+import android.util.Log;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+
+/**
+ * After boot, keep adb reachable until a paired host has switched adbd to a fixed TCP port.
+ * Android only runs wireless debugging on a connected Wi-Fi network, and a wired box never joins
+ * Wi-Fi unless something asks for it, so this service holds a Wi-Fi network request (Ethernet
+ * stays the default route) and turns wireless debugging on. Once the fixed port answers on
+ * loopback (the host ran `adb tcpip PORT`), it lets Wi-Fi go and stops.
+ */
+public class Keep extends Service {
+  static final String TAG = "AdbKeep";
+  static final int DEFAULT_PORT = 5555;
+  static final long TICK_MS = 10_000;
+
+  final Handler h = new Handler(Looper.getMainLooper());
+  ConnectivityManager cm;
+  ConnectivityManager.NetworkCallback cb;
+  volatile boolean wifiUp;
+  boolean running;
+  int port = DEFAULT_PORT;
+
+  @Override public IBinder onBind(Intent i) { return null; }
+
+  @Override public int onStartCommand(Intent intent, int flags, int startId) {
+    NotificationManager nm = getSystemService(NotificationManager.class);
+    nm.createNotificationChannel(
+        new NotificationChannel("keep", "ADB Keep", NotificationManager.IMPORTANCE_MIN));
+    Notification n = new Notification.Builder(this, "keep")
+        .setContentTitle("Keeping adb reachable")
+        .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+        .build();
+    if (android.os.Build.VERSION.SDK_INT >= 34) {
+      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+    } else {
+      startForeground(1, n);
+    }
+    // "port" extra: probe another port (testing the Wi-Fi path while the fixed port is already up).
+    if (intent != null) port = intent.getIntExtra("port", DEFAULT_PORT);
+    if (!running) {
+      running = true;
+      start();
+    }
+    return START_STICKY;
+  }
+
+  void start() {
+    cm = getSystemService(ConnectivityManager.class);
+    cb = new ConnectivityManager.NetworkCallback() {
+      @Override public void onAvailable(Network n) { wifiUp = true; Log.i(TAG, "wifi available"); }
+      @Override public void onLost(Network n) { wifiUp = false; Log.i(TAG, "wifi lost"); }
+    };
+    cm.requestNetwork(new NetworkRequest.Builder()
+        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), cb);
+    Log.i(TAG, "started; holding a wifi request until port " + port + " answers");
+    h.post(this::tick);
+  }
+
+  void tick() {
+    new Thread(() -> {
+      boolean open = portOpen(port);
+      h.post(() -> step(open));
+    }).start();
+  }
+
+  void step(boolean open) {
+    if (open) {
+      Log.i(TAG, "port " + port + " is up; releasing wifi and stopping");
+      finish();
+      return;
+    }
+    if (wifiUp) {
+      try {
+        if (Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0) != 1) {
+          Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
+          Log.i(TAG, "set adb_wifi_enabled=1");
+        }
+      } catch (SecurityException e) {
+        Log.e(TAG, "WRITE_SECURE_SETTINGS not granted", e);
+      }
+    }
+    h.postDelayed(this::tick, TICK_MS);
+  }
+
+  static boolean portOpen(int port) {
+    try (Socket s = new Socket()) {
+      s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
+      return true;
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  void finish() {
+    h.removeCallbacksAndMessages(null);
+    if (cb != null) {
+      try { cm.unregisterNetworkCallback(cb); } catch (Exception ignored) { }
+      cb = null;
+    }
+    running = false;
+    stopForeground(STOP_FOREGROUND_REMOVE);
+    stopSelf();
+  }
+
+  @Override public void onDestroy() {
+    if (cb != null) {
+      try { cm.unregisterNetworkCallback(cb); } catch (Exception ignored) { }
+    }
+    super.onDestroy();
+  }
+}
