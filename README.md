@@ -20,6 +20,8 @@ make it persistent (`persist.adb.tcp.port`).
 4. The service probes `127.0.0.1:5555` every 10 s. Once that port answers, it releases Wi-Fi and stops.
    If 5555 is already open at boot, it stops at once.
 
+A self-check job re-arms every ~15 minutes (also across reboots): if debugging was switched off it turns
+it back on, and if 5555 doesn't answer it reruns the flow above. Uninstalling the app is how to stop it.
 The app has no UI, no launcher entry and nothing that keeps running.
 
 ## Requirements
@@ -41,6 +43,7 @@ ANDROID_SDK=~/Android/Sdk ./build.sh   # aapt2 + javac + d8 + apksigner, no Grad
 adb -s DEV install -r adbkeep.apk
 adb -s DEV shell pm grant com.sev.adbkeep android.permission.WRITE_SECURE_SETTINGS
 adb -s DEV shell am start-foreground-service -n com.sev.adbkeep/.Keep   # clears the stopped state so BOOT_COMPLETED is delivered
+adb -s DEV shell cmd deviceidle whitelist +com.sev.adbkeep   # lets the self-check job run and start the flow
 ```
 
 **Install from release:** instead of building, download `adbkeep-<version>.apk` from

@@ -34,7 +34,7 @@ public class Keep extends Service {
   ConnectivityManager cm;
   ConnectivityManager.NetworkCallback cb;
   volatile boolean wifiUp;
-  boolean running;
+  static volatile boolean running;
   int port = DEFAULT_PORT;
 
   @Override public IBinder onBind(Intent i) { return null; }
@@ -53,6 +53,7 @@ public class Keep extends Service {
       startForeground(1, n);
     }
     // "port" extra: probe another port (testing the Wi-Fi path while the fixed port is already up).
+    Check.schedule(this);
     if (intent != null) port = intent.getIntExtra("port", DEFAULT_PORT);
     if (!running) {
       running = true;
@@ -120,6 +121,7 @@ public class Keep extends Service {
   }
 
   @Override public void onDestroy() {
+    running = false;
     if (cb != null) {
       try { cm.unregisterNetworkCallback(cb); } catch (Exception ignored) { }
     }
