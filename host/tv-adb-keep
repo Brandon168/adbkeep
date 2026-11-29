@@ -1,13 +1,19 @@
 #!/bin/bash
-# Keep family TVs on fixed-port adb (IP:5555) across reboots.
+# Keep Android TV boxes on fixed-port adb (IP:5555) across reboots.
 # After a boot the ADB Keep helper on the TV turns Wireless debugging on (random TLS port, this host
 # is paired); this finds that TLS endpoint, switches adbd to tcpip 5555 and reconnects on the wired
 # IP. Devices: ~/.config/tv-adb-keep/devices ("SERIAL IP" per line). Runs from tv-adb-keep.timer.
 set -uo pipefail
-ADB=${ADB:-$HOME/.local/bin/adb}
+ADB=${ADB:-adb}
 CONF=${TV_ADB_KEEP_DEVICES:-$HOME/.config/tv-adb-keep/devices}
 PORT=5555
 log() { echo "$*"; }
+
+command -v "$ADB" >/dev/null || { echo "tv-adb-keep: adb not found ($ADB); install platform-tools or set ADB" >&2; exit 1; }
+if [ ! -f "$CONF" ]; then
+  echo "tv-adb-keep: no devices file at $CONF; add one 'SERIAL IP' line per box (or set TV_ADB_KEEP_DEVICES)" >&2
+  exit 1
+fi
 
 up() { [ "$(timeout 8 "$ADB" -s "$1" get-state 2>/dev/null)" = device ]; }
 

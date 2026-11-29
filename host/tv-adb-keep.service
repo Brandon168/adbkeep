@@ -1,0 +1,7 @@
+[Unit]
+Description=Keep Android TV boxes on fixed-port adb
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/tv-adb-keep
