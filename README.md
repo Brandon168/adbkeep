@@ -43,10 +43,18 @@ adb -s DEV shell pm grant com.sev.adbkeep android.permission.WRITE_SECURE_SETTIN
 adb -s DEV shell am start-foreground-service -n com.sev.adbkeep/.Keep   # clears the stopped state so BOOT_COMPLETED is delivered
 ```
 
+**Install from release:** instead of building, download `adbkeep-<version>.apk` from
+[Releases](https://github.com/Brandon168/adbkeep/releases) (check it against the `.sha256` file), then run the
+same steps above with that file (`adb -s DEV install -r adbkeep-v1.0.apk`, then `pm grant` and
+`am start-foreground-service`). Release APKs are signed with a
+different key than self-built ones, so switching a box between the two needs `adb uninstall com.sev.adbkeep`
+first (then grant and start again).
+
 `build.sh` needs a JDK and an SDK with build-tools and `platforms;android-34`. It finds the SDK through
 `ANDROID_SDK`, `ANDROID_HOME` or `ANDROID_SDK_ROOT`, and uses the newest build-tools. Overrides:
 `BUILD_TOOLS` (a build-tools directory), `PLATFORM_JAR` (an `android.jar`) and `ADBKEEP_KEYSTORE`
-(default `~/.config/adbkeep/keystore.jks`, created on first build).
+(default `~/.config/adbkeep/keystore.jks`, created on first build), with `ADBKEEP_KS_PASS` for its password
+(default `adbkeep`).
 
 To test without a reboot: `am start-foreground-service -n com.sev.adbkeep/.Keep --ei port 5556`
 (probes a port that stays closed, so the Wi-Fi path runs), then `am stopservice com.sev.adbkeep/.Keep`.

@@ -1,0 +1,61 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release (must already exist)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Check the tagged build.sh supports CI signing
+        run: grep -q ADBKEEP_KS_PASS build.sh || { echo "build.sh at $TAG predates ADBKEEP_KS_PASS"; exit 1; }
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install SDK packages if missing
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$ANDROID_HOME/build-tools/34.0.0/aapt2" ] || yes | "$SDKM" --install "build-tools;34.0.0" >/dev/null
+          [ -f "$ANDROID_HOME/platforms/android-34/android.jar" ] || yes | "$SDKM" --install "platforms;android-34" >/dev/null
+
+      - name: Build and sign
+        env:
+          ADBKEEP_KEYSTORE_B64: ${{ secrets.ADBKEEP_KEYSTORE_B64 }}
+          ADBKEEP_KS_PASS: ${{ secrets.ADBKEEP_KS_PASS }}
+        run: |
+          export ADBKEEP_KEYSTORE="$RUNNER_TEMP/release.jks"
+          printf '%s' "$ADBKEEP_KEYSTORE_B64" | base64 -d > "$ADBKEEP_KEYSTORE"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0" ./build.sh
+          rm -f "$ADBKEEP_KEYSTORE"
+          NAME="adbkeep-$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9._-' -).apk"
+          mv adbkeep.apk "$NAME"
+          sha256sum "$NAME" > "$NAME.sha256"
+          cat "$NAME.sha256"
+          echo "APK=$NAME" >> "$GITHUB_ENV"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.APK }}
+            ${{ env.APK }}.sha256
