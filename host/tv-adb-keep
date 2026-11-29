@@ -11,12 +11,29 @@ log() { echo "$*"; }
 
 up() { [ "$(timeout 8 "$ADB" -s "$1" get-state 2>/dev/null)" = device ]; }
 
+# Fixed-port adb the TV advertises itself (adbd's _adb._tcp mDNS record): finds it after its IP changed,
+# e.g. Ethernet plugged in or a new DHCP lease. Prints the endpoint it connected to.
+advertised() {
+  local alt
+  for alt in $(timeout 8 "$ADB" mdns services 2>/dev/null | awk -v n="adb-$serial" '$1 == n && $2 ~ /_adb\._tcp/ {print $3}'); do
+    [ "$alt" = "$target" ] && continue
+    timeout 8 "$ADB" connect "$alt" >/dev/null 2>&1 && up "$alt" && { echo "$alt"; return 0; }
+  done
+  return 1
+}
+# Record the TV's new IP so the next run goes straight to it.
+moved() {
+  sed -i "s/^$serial[[:space:]][[:space:]]*[0-9.][0-9.]*/$serial ${1%:*}/" "$CONF"
+  log "$serial: moved $target -> $1 (devices file updated)"
+}
+
 while read -r serial ip _; do
   [ -z "${serial:-}" ] || [ "${serial:0:1}" = "#" ] && continue
   target="$ip:$PORT"
   up "$target" && continue
   timeout 8 "$ADB" connect "$target" >/dev/null 2>&1
   up "$target" && { log "$serial: reconnected $target"; continue; }
+  alt=$(advertised) && { moved "$alt"; continue; }
 
   # Fixed port is down (reboot): look for the helper's wireless-debugging endpoint.
   tls=$("$ADB" devices | awk -v p="adb-$serial-" 'index($1, p) == 1 && $1 ~ /_adb-tls-connect/ && $2 == "device" {print $1; exit}')
@@ -37,9 +54,7 @@ while read -r serial ip _; do
   if up "$target"; then
     log "$serial: switched $tls -> $target"
   else
-    # The wired IP may have changed: try whatever the TV advertises for fixed-port adb.
-    for alt in $(timeout 8 "$ADB" mdns services 2>/dev/null | awk -v n="adb-$serial" '$1 == n && $2 ~ /_adb\._tcp/ {print $3}'); do
-      timeout 8 "$ADB" connect "$alt" >/dev/null 2>&1 && up "$alt" && { log "$serial: switched to $alt (not $target; update $CONF)"; break; }
-    done
+    # The wired IP may have changed: use whatever the TV advertises for fixed-port adb.
+    alt=$(advertised) && moved "$alt" || log "$serial: switched $tls to tcpip, but no fixed-port endpoint answered"
   fi
 done < "$CONF"
