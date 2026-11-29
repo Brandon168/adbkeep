@@ -10,9 +10,11 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
 import java.net.InetSocketAddress;
@@ -36,6 +38,10 @@ public class Keep extends Service {
   volatile boolean wifiUp;
   static volatile boolean running;
   int port = DEFAULT_PORT;
+  // Without this a sleeping box suspends the CPU and the flow stalls before Wi-Fi joins.
+  // Renewed every tick; the timeout only matters if the process wedges.
+  PowerManager.WakeLock wl;
+  int ticks;
 
   @Override public IBinder onBind(Intent i) { return null; }
 
@@ -57,6 +63,8 @@ public class Keep extends Service {
     if (intent != null) port = intent.getIntExtra("port", DEFAULT_PORT);
     if (!running) {
       running = true;
+      wl = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "adbkeep:flow");
+      wl.setReferenceCounted(false);
       start();
     }
     return START_STICKY;
@@ -75,6 +83,7 @@ public class Keep extends Service {
   }
 
   void tick() {
+    if (wl != null) wl.acquire(30 * 60_000L);
     new Thread(() -> {
       boolean open = portOpen(port);
       h.post(() -> step(open));
@@ -86,6 +95,16 @@ public class Keep extends Service {
       Log.i(TAG, "port " + port + " is up; releasing wifi and stopping");
       finish();
       return;
+    }
+    // Asleep, the framework stops scanning on boxes without offloaded (PNO) scans, so a saved
+    // network is never found. Ask for a scan every 4th tick (~40 s, inside the 4 per 2 min limit).
+    // Doze drops scans while idle; one in a maintenance window is enough to join.
+    if (!wifiUp && ticks++ % 4 == 0) {
+      try {
+        getSystemService(WifiManager.class).startScan();
+      } catch (SecurityException e) {
+        if (ticks == 1) Log.w(TAG, "can't request wifi scans (location permission granted?)", e);
+      }
     }
     if (wifiUp) {
       try {
@@ -116,12 +135,18 @@ public class Keep extends Service {
       cb = null;
     }
     running = false;
+    releaseWakeLock();
     stopForeground(STOP_FOREGROUND_REMOVE);
     stopSelf();
   }
 
+  void releaseWakeLock() {
+    if (wl != null && wl.isHeld()) wl.release();
+  }
+
   @Override public void onDestroy() {
     running = false;
+    releaseWakeLock();
     if (cb != null) {
       try { cm.unregisterNetworkCallback(cb); } catch (Exception ignored) { }
     }

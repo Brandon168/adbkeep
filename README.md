@@ -22,6 +22,9 @@ make it persistent (`persist.adb.tcp.port`).
 
 A self-check job re-arms every ~15 minutes (also across reboots): if debugging was switched off it turns
 it back on, and if 5555 doesn't answer it reruns the flow above. Uninstalling the app is how to stop it.
+While asleep, boxes without offloaded (PNO) Wi-Fi scanning never scan, and Doze drops scan requests
+until its next maintenance window (up to ~6 h), so the flow requests a scan every ~40 s (needs the
+location grants above; only used to request scans). On an asleep wired box, recovery can wait for that window or for the TV to turn on.
 The app has no UI, no launcher entry and nothing that keeps running.
 
 ## Requirements
@@ -44,6 +47,8 @@ adb -s DEV install -r adbkeep.apk
 adb -s DEV shell pm grant com.sev.adbkeep android.permission.WRITE_SECURE_SETTINGS
 adb -s DEV shell am start-foreground-service -n com.sev.adbkeep/.Keep   # clears the stopped state so BOOT_COMPLETED is delivered
 adb -s DEV shell cmd deviceidle whitelist +com.sev.adbkeep   # lets the self-check job run and start the flow
+adb -s DEV shell pm grant com.sev.adbkeep android.permission.ACCESS_FINE_LOCATION       # optional: lets a sleeping box
+adb -s DEV shell pm grant com.sev.adbkeep android.permission.ACCESS_BACKGROUND_LOCATION # request Wi-Fi scans (see below)
 ```
 
 **Install from release:** instead of building, download `adbkeep-<version>.apk` from
