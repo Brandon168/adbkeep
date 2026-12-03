@@ -3,11 +3,22 @@
 # After a boot the ADB Keep helper on the TV turns Wireless debugging on (random TLS port, this host
 # is paired); this finds that TLS endpoint, switches adbd to tcpip 5555 and reconnects on the wired
 # IP. Devices: ~/.config/tv-adb-keep/devices ("SERIAL IP" per line). Runs from tv-adb-keep.timer.
+# Device leases (#1092, the generic lease book): a TV with an exclusive hold is not touched at all (no connect,
+# no tcpip, so no authorization prompt on it). A reconnect holds the TV shared for its own duration, so an exclusive
+# taker that arrives meanwhile is refused instead of racing the tcpip switch. If the lease check itself fails, the
+# TV is left alone and the line says so.
 set -uo pipefail
 ADB=${ADB:-adb}
 CONF=${TV_ADB_KEEP_DEVICES:-$HOME/.config/tv-adb-keep/devices}
 PORT=5555
+NODE=$(command -v node || echo "$HOME/.local/bin/node")
+# The lease CLI: an explicit override, else sev-live's once it carries the generic book, else the staged copy of it.
+LEASE_CLI=${SEV_DEVICE_LEASE_CLI:-$HOME/code/sev-live/scripts/device-lease.ts}
+if [ -z "${SEV_DEVICE_LEASE_CLI:-}" ] && ! grep -q ResourceLeases "$LEASE_CLI" 2>/dev/null; then
+  LEASE_CLI=$HOME/.cache/sev/resource-lease-bootstrap/scripts/device-lease.ts
+fi
 log() { echo "$*"; }
+lease() { "$NODE" "$LEASE_CLI" "$@" </dev/null; }
 
 command -v "$ADB" >/dev/null || { echo "tv-adb-keep: adb not found ($ADB); install platform-tools or set ADB" >&2; exit 1; }
 if [ ! -f "$CONF" ]; then
@@ -16,6 +27,19 @@ if [ ! -f "$CONF" ]; then
 fi
 
 up() { [ "$(timeout 8 "$ADB" -s "$1" get-state 2>/dev/null)" = device ]; }
+
+# The one line that says why the lease CLI failed (its own message, or the first error line of a crash).
+lease_error() { grep -m1 -E 'Error|error' "$1" || head -1 "$1"; }
+
+# Sets HELD to the TV's exclusive hold, worded as the lease book words it. Returns 0 if there is one, 1 if not, 2 if the check failed.
+exclusive_hold() {
+  local out errf
+  errf=$(mktemp) || { HELD="no temp file for the lease check"; return 2; }
+  if ! out=$(lease who "$serial" 2>"$errf"); then HELD=$(lease_error "$errf"); rm -f "$errf"; return 2; fi
+  rm -f "$errf"
+  HELD=$(printf '%s\n' "$out" | grep -F '(exclusive)' | head -1)
+  [ -n "$HELD" ]
+}
 
 # Fixed-port adb the TV advertises itself (adbd's _adb._tcp mDNS record): finds it after its IP changed,
 # e.g. Ethernet plugged in or a new DHCP lease. Prints the endpoint it connected to.
@@ -33,13 +57,12 @@ moved() {
   log "$serial: moved $target -> $1 (devices file updated)"
 }
 
-while read -r serial ip _; do
-  [ -z "${serial:-}" ] || [ "${serial:0:1}" = "#" ] && continue
-  target="$ip:$PORT"
-  up "$target" && continue
+# The reconnect steps. Only ever run under this TV's shared hold (see reconnect).
+reconnect_steps() {
+  local tls ep alt _
   timeout 8 "$ADB" connect "$target" >/dev/null 2>&1
-  up "$target" && { log "$serial: reconnected $target"; continue; }
-  alt=$(advertised) && { moved "$alt"; continue; }
+  up "$target" && { log "$serial: reconnected $target"; return 0; }
+  alt=$(advertised) && { moved "$alt"; return 0; }
 
   # Fixed port is down (reboot): look for the helper's wireless-debugging endpoint.
   tls=$("$ADB" devices | awk -v p="adb-$serial-" 'index($1, p) == 1 && $1 ~ /_adb-tls-connect/ && $2 == "device" {print $1; exit}')
@@ -49,7 +72,7 @@ while read -r serial ip _; do
   fi
   if [ -z "$tls" ]; then
     log "$serial: unreachable (no $target, no wireless-debugging endpoint)"
-    continue
+    return 0
   fi
   timeout 15 "$ADB" -s "$tls" tcpip "$PORT" >/dev/null 2>&1
   for _ in 1 2 3 4 5 6; do
@@ -63,4 +86,29 @@ while read -r serial ip _; do
     # The wired IP may have changed: use whatever the TV advertises for fixed-port adb.
     alt=$(advertised) && moved "$alt" || log "$serial: switched $tls to tcpip, but no fixed-port endpoint answered"
   fi
+}
+
+# Reconnect under a shared hold. An exclusive taker that got in first refuses it; the refusal's facts are logged.
+reconnect() {
+  local tok rc errf
+  errf=$(mktemp) || return 0
+  tok=$(lease take "$serial" --pid "$$" --mode shared --job "tv-adb-keep reconnect" --ttl 900 2>"$errf"); rc=$?
+  if [ $rc -ne 0 ]; then
+    log "$(lease_error "$errf"); not touched"
+    rm -f "$errf"
+    return 0
+  fi
+  rm -f "$errf"
+  reconnect_steps
+  lease release "$serial" "$tok" >/dev/null 2>&1 || log "$serial: shared hold was not released (it ends with this run)"
+}
+
+while read -r serial ip _; do
+  [ -z "${serial:-}" ] || [ "${serial:0:1}" = "#" ] && continue
+  target="$ip:$PORT"
+  exclusive_hold; held=$?
+  if [ "$held" -eq 0 ]; then log "$HELD; not touched"; continue; fi
+  if [ "$held" -eq 2 ]; then log "$serial: lease check failed, not touched: $HELD"; continue; fi
+  up "$target" && continue
+  reconnect
 done < "$CONF"
