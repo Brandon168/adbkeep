@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.sev.adbkeep" android:versionCode="5" android:versionName="1.4">
+    package="com.sev.adbkeep" android:versionCode="6" android:versionName="1.5">
   <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
@@ -16,7 +16,8 @@
   <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>
   <uses-feature android:name="android.software.leanback" android:required="false"/>
   <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
-  <application android:label="ADB Keep" android:allowBackup="false">
+  <application android:name=".App" android:label="ADB Keep" android:allowBackup="false"
+      android:networkSecurityConfig="@xml/network_security_config">
     <receiver android:name=".Boot" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.BOOT_COMPLETED"/>

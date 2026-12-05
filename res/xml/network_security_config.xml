@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext only to sevd's LAN app-health ingest (#1253); everything else stays HTTPS-only. -->
+<network-security-config>
+  <base-config cleartextTrafficPermitted="false"/>
+  <domain-config cleartextTrafficPermitted="true">
+    <domain includeSubdomains="false">192.168.2.65</domain>
+  </domain-config>
+</network-security-config>
