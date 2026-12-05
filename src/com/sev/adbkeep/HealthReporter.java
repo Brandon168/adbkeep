@@ -92,7 +92,7 @@ final class HealthReporter {
     return Arrays.copyOfRange(fs, drop, fs.length);
   }
 
-  /** Native crashes, ANRs and low-memory kills newer than the newest one already queued (API 30+). */
+  /** Native crashes, ANRs and low-memory kills while working (Health.lowMemoryKillCounts), newer than the newest one seen (API 30+). */
   private static void readExits(Context c) throws IOException {
     SharedPreferences sp = c.getSharedPreferences("app-health", Context.MODE_PRIVATE);
     long last = sp.getLong("exitAt", 0), newest = last;
@@ -105,7 +105,9 @@ final class HealthReporter {
       switch (x.getReason()) {
         case ApplicationExitInfo.REASON_CRASH_NATIVE: enqueue(c, Health.body(id, v, "native-crash", ts / 1000, "status", x.getStatus())); break;
         case ApplicationExitInfo.REASON_ANR: enqueue(c, Health.body(id, v, "anr", ts / 1000)); break;
-        case ApplicationExitInfo.REASON_LOW_MEMORY: enqueue(c, Health.body(id, v, "low-memory-kill", ts / 1000)); break;
+        case ApplicationExitInfo.REASON_LOW_MEMORY:
+          if (Health.lowMemoryKillCounts(x.getImportance())) enqueue(c, Health.body(id, v, "low-memory-kill", ts / 1000));
+          break;
         default: break;
       }
     }

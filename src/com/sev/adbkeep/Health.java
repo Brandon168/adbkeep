@@ -46,6 +46,17 @@ final class Health {
     return null;
   }
 
+  /** RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE: the process was doing something the person or the box relied on. */
+  static final int IMPORTANCE_PERCEPTIBLE = 230;
+
+  /**
+   * Whether a low-memory kill is worth a report: only while the process was working (foreground, a foreground service
+   * or perceptible). A kill at service or cached importance is Android reclaiming an idle process, its normal cleanup.
+   */
+  static boolean lowMemoryKillCounts(int importance) {
+    return importance > 0 && importance <= IMPORTANCE_PERCEPTIBLE;
+  }
+
   /** The throwable's simple class name, tagged. */
   static String exc(Throwable t) {
     return t == null ? null : tag(t.getClass().getSimpleName());

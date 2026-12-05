@@ -40,6 +40,12 @@ public class HealthTest {
     eq("no message in body", false, body.contains("secret") || body.contains("path") || body.contains("http"));
     eq("empty tag dropped", false, Health.body(id, "1.5", "anr", 1L, "where", null).contains("where"));
     eq("body under 64 KB", true, body.length() < 64 * 1024);
+    eq("low-memory kill in the foreground counts", true, Health.lowMemoryKillCounts(100));
+    eq("low-memory kill in a foreground service counts", true, Health.lowMemoryKillCounts(125));
+    eq("low-memory kill while perceptible counts", true, Health.lowMemoryKillCounts(230));
+    eq("low-memory kill of a background service is cleanup", false, Health.lowMemoryKillCounts(300));
+    eq("low-memory kill of a cached process is cleanup", false, Health.lowMemoryKillCounts(400));
+    eq("unknown importance is not reported", false, Health.lowMemoryKillCounts(0));
     System.out.println(fails == 0 ? "OK" : fails + " FAILED");
     System.out.println(body);
     if (fails != 0) System.exit(1);

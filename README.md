@@ -43,8 +43,9 @@ open, so keep the box on a network you trust. The app's only sensitive permissio
 
 When `build.sh` finds an app-health key (`APP_HEALTH_KEY_FILE`, default `~/assistant/.secrets/app-health/adbkeep.key`),
 it bakes it into the build (generated into `out/`, never committed) and the app reports its own crashes
-(uncaught exception, native crash, ANR, low-memory kill) to the LAN app-health ingest at its next start: event
-names, times and code tags only. Without the key (release builds included) the reporter is off.
+(uncaught exception, native crash, ANR, and a low-memory kill while it was working) to the LAN app-health ingest at its
+next start: event names, times and code tags only. A low-memory kill of the idle (cached or background) process is
+Android's normal cleanup and is not sent. Without the key (release builds included) the reporter is off.
 Test the payload builder: `javac -d /tmp/hk src/com/sev/adbkeep/Health.java test/HealthTest.java && java -cp /tmp/hk com.sev.adbkeep.HealthTest`.
 
 ## Install (once per box, over adb)
