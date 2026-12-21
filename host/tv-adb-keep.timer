@@ -1,9 +1,10 @@
 [Unit]
-Description=Run tv-adb-keep every 2 minutes
+Description=Safety sweep of family TVs' adb every 15 minutes (tv-adb-follow reconnects on events)
 
 [Timer]
-OnBootSec=1min
-OnUnitActiveSec=2min
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=1min
 
 [Install]
 WantedBy=timers.target

@@ -1,7 +1,8 @@
 [Unit]
-Description=Keep Android TV boxes on fixed-port adb
-After=network-online.target
+Description=Safety sweep: family TVs on fixed-port adb (tv-adb-follow does the live reconnects)
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/tv-adb-keep
+ExecStart=%h/assistant/scripts/tv-adb-keep --sweep
+TimeoutStartSec=10min
+Nice=10

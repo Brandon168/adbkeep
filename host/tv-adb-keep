@@ -2,7 +2,11 @@
 # Keep Android TV boxes on fixed-port adb (IP:5555) across reboots.
 # After a boot the ADB Keep helper on the TV turns Wireless debugging on (random TLS port, this host
 # is paired); this finds that TLS endpoint, switches adbd to tcpip 5555 and reconnects on the wired
-# IP. Devices: ~/.config/tv-adb-keep/devices ("SERIAL IP" per line). Runs from tv-adb-keep.timer.
+# IP. Devices: ~/.config/tv-adb-keep/devices ("SERIAL IP" per line).
+# Callers (#2264): tv-adb-follow runs it as `tv-adb-keep SERIAL...` the moment a TV comes up (mDNS announce, adb
+# track-devices drop); tv-adb-keep.timer runs `tv-adb-keep --sweep` every 15 min as the safety net, and a sweep that has
+# to fix a TV logs it at warning level ("follower missed"), since the follower should have caught it first. A lock
+# keeps the two from working the same TV at once.
 # Device leases (#1092, the generic lease book): a TV with an exclusive hold is not touched at all (no connect,
 # no tcpip, so no authorization prompt on it). A reconnect holds the TV shared for its own duration, so an exclusive
 # taker that arrives meanwhile is refused instead of racing the tcpip switch. If the lease check itself fails, the
@@ -17,6 +21,10 @@ LEASE_CLI=${SEV_DEVICE_LEASE_CLI:-$HOME/code/sev-live/scripts/device-lease.ts}
 if [ -z "${SEV_DEVICE_LEASE_CLI:-}" ] && ! grep -q ResourceLeases "$LEASE_CLI" 2>/dev/null; then
   LEASE_CLI=$HOME/.cache/sev/resource-lease-bootstrap/scripts/device-lease.ts
 fi
+SWEEP=0
+[ "${1:-}" = --sweep ] && { SWEEP=1; shift; }
+ONLY=" $* "   # serials to work on (empty: every TV in the devices file)
+FIXED=0       # set when this TV's reconnect brought fixed-port adb back
 log() { echo "$*"; }
 lease() { "$NODE" "$LEASE_CLI" "$@" </dev/null; }
 
@@ -26,7 +34,7 @@ if [ ! -f "$CONF" ]; then
   exit 1
 fi
 
-up() { [ "$(timeout 8 "$ADB" -s "$1" get-state 2>/dev/null)" = device ]; }
+up() { [ "$(timeout 8 "$ADB" 9>&- -s "$1" get-state 2>/dev/null)" = device ]; }
 
 # The one line that says why the lease CLI failed (its own message, or the first error line of a crash).
 lease_error() { grep -m1 -E 'Error|error' "$1" || head -1 "$1"; }
@@ -45,9 +53,9 @@ exclusive_hold() {
 # e.g. Ethernet plugged in or a new DHCP lease. Prints the endpoint it connected to.
 advertised() {
   local alt
-  for alt in $(timeout 8 "$ADB" mdns services 2>/dev/null | awk -v n="adb-$serial" '$1 == n && $2 ~ /_adb\._tcp/ {print $3}'); do
+  for alt in $(timeout 8 "$ADB" 9>&- mdns services 2>/dev/null | awk -v n="adb-$serial" '$1 == n && $2 ~ /_adb\._tcp/ {print $3}'); do
     [ "$alt" = "$target" ] && continue
-    timeout 8 "$ADB" connect "$alt" >/dev/null 2>&1 && up "$alt" && { echo "$alt"; return 0; }
+    timeout 8 "$ADB" 9>&- connect "$alt" >/dev/null 2>&1 && up "$alt" && { echo "$alt"; return 0; }
   done
   return 1
 }
@@ -60,31 +68,31 @@ moved() {
 # The reconnect steps. Only ever run under this TV's shared hold (see reconnect).
 reconnect_steps() {
   local tls ep alt _
-  timeout 8 "$ADB" connect "$target" >/dev/null 2>&1
-  up "$target" && { log "$serial: reconnected $target"; return 0; }
-  alt=$(advertised) && { moved "$alt"; return 0; }
+  timeout 8 "$ADB" 9>&- connect "$target" >/dev/null 2>&1
+  up "$target" && { log "$serial: reconnected $target"; FIXED=1; return 0; }
+  alt=$(advertised) && { moved "$alt"; FIXED=1; return 0; }
 
   # Fixed port is down (reboot): look for the helper's wireless-debugging endpoint.
-  tls=$("$ADB" devices | awk -v p="adb-$serial-" 'index($1, p) == 1 && $1 ~ /_adb-tls-connect/ && $2 == "device" {print $1; exit}')
+  tls=$("$ADB" 9>&- devices | awk -v p="adb-$serial-" 'index($1, p) == 1 && $1 ~ /_adb-tls-connect/ && $2 == "device" {print $1; exit}')
   if [ -z "$tls" ]; then
-    ep=$(timeout 8 "$ADB" mdns services 2>/dev/null | awk -v p="adb-$serial-" 'index($1, p) == 1 && $2 ~ /_adb-tls-connect/ {print $3; exit}')
-    [ -n "$ep" ] && timeout 8 "$ADB" connect "$ep" >/dev/null 2>&1 && up "$ep" && tls=$ep
+    ep=$(timeout 8 "$ADB" 9>&- mdns services 2>/dev/null | awk -v p="adb-$serial-" 'index($1, p) == 1 && $2 ~ /_adb-tls-connect/ {print $3; exit}')
+    [ -n "$ep" ] && timeout 8 "$ADB" 9>&- connect "$ep" >/dev/null 2>&1 && up "$ep" && tls=$ep
   fi
   if [ -z "$tls" ]; then
     log "$serial: unreachable (no $target, no wireless-debugging endpoint)"
     return 0
   fi
-  timeout 15 "$ADB" -s "$tls" tcpip "$PORT" >/dev/null 2>&1
+  timeout 15 "$ADB" 9>&- -s "$tls" tcpip "$PORT" >/dev/null 2>&1
   for _ in 1 2 3 4 5 6; do
     sleep 5
-    timeout 8 "$ADB" connect "$target" >/dev/null 2>&1
+    timeout 8 "$ADB" 9>&- connect "$target" >/dev/null 2>&1
     up "$target" && break
   done
   if up "$target"; then
-    log "$serial: switched $tls -> $target"
+    log "$serial: switched $tls -> $target"; FIXED=1
   else
     # The wired IP may have changed: use whatever the TV advertises for fixed-port adb.
-    alt=$(advertised) && moved "$alt" || log "$serial: switched $tls to tcpip, but no fixed-port endpoint answered"
+    alt=$(advertised) && { moved "$alt"; FIXED=1; } || log "$serial: switched $tls to tcpip, but no fixed-port endpoint answered"
   fi
 }
 
@@ -99,12 +107,21 @@ reconnect() {
     return 0
   fi
   rm -f "$errf"
+  FIXED=0
   reconnect_steps
+  # <4> = journald warning: the sweep had to fix a TV that was reachable, so tv-adb-follow missed its event.
+  [ "$SWEEP" = 1 ] && [ "$FIXED" = 1 ] && log "<4>$serial: sweep fixed $target; tv-adb-follow missed this TV coming up (check: journalctl --user -u tv-adb-follow)"
   lease release "$serial" "$tok" >/dev/null 2>&1 || log "$serial: shared hold was not released (it ends with this run)"
 }
 
+# One run at a time: the follower and the sweep never work a TV together. Every adb call closes fd 9 (9>&-): an adb
+# server that one of them starts would otherwise inherit the lock and hold it forever.
+exec 9>"${TV_ADB_KEEP_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/tv-adb-keep.lock}"
+flock -w 300 9 || { echo "tv-adb-keep: another run held the lock for 5 min; skipped" >&2; exit 0; }
+
 while read -r serial ip _; do
   [ -z "${serial:-}" ] || [ "${serial:0:1}" = "#" ] && continue
+  [ "$ONLY" = "  " ] || [[ "$ONLY" == *" $serial "* ]] || continue
   target="$ip:$PORT"
   exclusive_hold; held=$?
   if [ "$held" -eq 0 ]; then log "$HELD; not touched"; continue; fi

@@ -1,0 +1,16 @@
+[Unit]
+# #2264: the adb server's own home. Started by whichever client ran first, it lived in that client's cgroup (a Sev
+# session, tv-playback-ha, a tv-adb-keep run) and systemd killed it when that unit stopped, dropping every TV at once.
+Description=adb server (shared by every adb client on this host)
+OnFailure=sev-unit-failed@%N.service
+
+[Service]
+Type=simple
+# A server some client started in its own unit would hold the port; take over from it (tv-adb-follow reconnects).
+ExecStartPre=-%h/.local/bin/adb kill-server
+ExecStart=%h/.local/bin/adb server nodaemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

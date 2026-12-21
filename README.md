@@ -79,23 +79,32 @@ The service requires `DUMP`, so only the shell can start it.
 
 ## Host side
 
-`host/tv-adb-keep` runs from a systemd user timer every 2 minutes. It reads `SERIAL IP` lines from
-`~/.config/tv-adb-keep/devices`. For each box, it reconnects `IP:5555`, or finds the box's TLS endpoint
-over mDNS, runs `tcpip 5555`, and reconnects. Checking a box that is already connected only queries the
-local adb server.
+Three user units, event-driven with a slow safety sweep (#2264):
 
-Install it as a user timer:
+- `host/tv-adb-follow` (`tv-adb-follow.service`, always on) watches mDNS (`avahi-browse` on `_adb._tcp` and
+  `_adb-tls-connect._tcp`) and `adb track-devices`. When a box announces itself, its wireless-debugging endpoint
+  appears, or its `IP:5555` drops (an adb server restart drops all of them), it runs `tv-adb-keep SERIAL` for that box
+  right away. After a drop it retries 15 s, 30 s, 1, 2 and 4 min later, then waits for the next announce.
+- `host/tv-adb-keep` does the reconnect. It reads `SERIAL IP` lines from `~/.config/tv-adb-keep/devices`, reconnects
+  `IP:5555`, or finds the box's TLS endpoint over mDNS, runs `tcpip 5555`, and reconnects. Checking a box that is
+  already connected only queries the local adb server. `tv-adb-keep.timer` runs `tv-adb-keep --sweep` every 15 min; a
+  sweep that has to fix a box logs it at warning level ("tv-adb-follow missed this TV coming up").
+- `adb-server.service` runs the adb server in its own unit. Otherwise the server lives in the cgroup of whichever
+  client started it and dies with that unit, dropping every box.
+
+Install (the units expect the scripts at `~/assistant/scripts/`):
 
 ```sh
-install -Dm755 host/tv-adb-keep ~/.local/bin/tv-adb-keep
-install -Dm644 host/tv-adb-keep.service host/tv-adb-keep.timer -t ~/.config/systemd/user/
+ln -s "$PWD/host/tv-adb-keep" "$PWD/host/tv-adb-follow" ~/assistant/scripts/
+install -Dm644 host/adb-server.service host/tv-adb-follow.service host/tv-adb-keep.service host/tv-adb-keep.timer -t ~/.config/systemd/user/
 mkdir -p ~/.config/tv-adb-keep && echo "SERIAL 192.168.1.50" >> ~/.config/tv-adb-keep/devices   # one line per box
-systemctl --user daemon-reload && systemctl --user enable --now tv-adb-keep.timer
-journalctl --user -u tv-adb-keep -f
+systemctl --user daemon-reload && systemctl --user enable --now adb-server.service tv-adb-follow.service tv-adb-keep.timer
+journalctl --user -u tv-adb-follow -u tv-adb-keep -f
 ```
 
 `SERIAL` is the box's adb serial (`adb shell getprop ro.serialno`). If `adb` isn't on the service's PATH, set
-`ADB=/path/to/adb` with `systemctl --user edit tv-adb-keep.service` (`[Service]` / `Environment=ADB=...`).
+`ADB=/path/to/adb` with `systemctl --user edit tv-adb-follow.service tv-adb-keep.service` (`[Service]` /
+`Environment=ADB=...`); `adb-server.service` runs `~/.local/bin/adb`.
 
 ## License
 

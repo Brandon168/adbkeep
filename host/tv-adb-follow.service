@@ -1,0 +1,15 @@
+[Unit]
+Description=Reconnect family TVs' fixed-port adb the moment they come up (mDNS + adb track-devices, #2264)
+Wants=adb-server.service
+After=adb-server.service
+OnFailure=sev-unit-failed@%N.service
+
+[Service]
+Type=simple
+ExecStart=%h/assistant/scripts/tv-adb-follow
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target

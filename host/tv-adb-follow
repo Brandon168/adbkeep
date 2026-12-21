@@ -1,0 +1,128 @@
+#!/bin/bash
+# tv-adb-follow: the event-driven half of tv-adb-keep (#2264). Reconnects a TV's fixed-port adb the moment it comes back,
+# instead of probing every TV on a timer. Event sources (both local, no Home Assistant needed):
+#   mDNS  avahi-browse on _adb._tcp and _adb-tls-connect._tcp: a TV announces these when adbd comes up after a boot,
+#         when the ADB Keep helper turns Wireless debugging on, or when its network wakes.
+#   adb   `adb track-devices`: a TV's IP:5555 dropping (or the adb server restarting, which drops every TV) or its
+#         wireless-debugging endpoint appearing.
+# A TV whose fixed-port adb isn't up gets `tv-adb-keep SERIAL` (lease checks, tcpip switch, IP moves all live there).
+# After a drop the TV may still be booting, so it is retried 15 s, 30 s, 1, 2 and 4 min after the first try, then left to its
+# next mDNS announce or the 15 min sweep (tv-adb-keep --sweep, which logs a warning if it finds one this missed).
+# Nothing here touches a TV that is up: "up" is the local adb server's view (get-state), no traffic to the TV.
+set -uo pipefail
+export LC_ALL=C
+ADB=${ADB:-adb}
+CONF=${TV_ADB_KEEP_DEVICES:-$HOME/.config/tv-adb-keep/devices}
+KEEP=${TV_ADB_KEEP:-$(dirname "$(readlink -f "$0")")/tv-adb-keep}
+MIN_GAP=${TV_ADB_FOLLOW_MIN_GAP:-15}   # seconds between two retries for one TV (an announce skips the wait)
+MAX_TRIES=6
+log() { echo "$*"; }
+
+command -v "$ADB" >/dev/null || { echo "tv-adb-follow: adb not found ($ADB)" >&2; exit 1; }
+command -v avahi-browse >/dev/null || { echo "tv-adb-follow: avahi-browse not found" >&2; exit 1; }
+[ -f "$CONF" ] || { echo "tv-adb-follow: no devices file at $CONF" >&2; exit 1; }
+
+# --- producers: each prints "<kind> <name>" lines --------------------------------------------------------------
+# mDNS: "+" lines (a service appeared). The instance name is adb-SERIAL or adb-SERIAL-xxxxxx.
+mdns() {
+  while :; do
+    avahi-browse -p -k "$1" 2>/dev/null | awk -F';' '$1 == "+" && $4 ~ /^adb-/ { print "mdns", $4; fflush() }'
+    sleep 5
+  done
+}
+# adb: diff each device-list snapshot against the last one (kept across adb server restarts, so a restart reads as
+# every TV dropping). Lines: "gone NAME" (was a device, isn't now), "new NAME" (is a device now).
+track() {
+  local -A prev=() cur=()
+  local len body name state n
+  while :; do
+    while IFS= read -r -N 4 len; do
+      [[ $len =~ ^[0-9a-fA-F]{4}$ ]] || break
+      body=""; n=$((16#$len))
+      [ "$n" -gt 0 ] && { IFS= read -r -N "$n" body || break; }
+      cur=()
+      while read -r name state _; do [ "$state" = device ] && cur[$name]=1; done <<<"$body"
+      for name in "${!prev[@]}"; do [ -n "${cur[$name]:-}" ] || echo "gone $name"; done
+      for name in "${!cur[@]}"; do [ -n "${prev[$name]:-}" ] || echo "new $name"; done
+      prev=(); for name in "${!cur[@]}"; do prev[$name]=1; done
+    done < <("$ADB" track-devices 2>/dev/null)
+    sleep 2   # the adb server went away; track-devices restarts it
+  done
+}
+
+# --- the TVs ---------------------------------------------------------------------------------------------------
+declare -A IP=()       # serial -> wired IP (re-read on every event: tv-adb-keep rewrites it when a TV moves)
+load() {
+  IP=()
+  local s i _
+  while read -r s i _; do
+    [ -z "${s:-}" ] || [ "${s:0:1}" = "#" ] && continue
+    IP[$s]=$i
+  done < "$CONF"
+}
+serial_of() { # NAME (IP:5555, adb-SERIAL[-x], adb-SERIAL-x._adb-tls-connect._tcp) -> serial in the devices file
+  local s n=${1%%._*}
+  if [[ $n == adb-* ]]; then n=${n#adb-}; n=${n%%-*}; [ -n "${IP[$n]:-}" ] && echo "$n"; return; fi
+  for s in "${!IP[@]}"; do [ "${IP[$s]}:5555" = "$1" ] && { echo "$s"; return; }; done
+}
+up() { [ "$(timeout 8 "$ADB" -s "${IP[$1]}:5555" get-state 2>/dev/null)" = device ]; }
+
+declare -A DUE=() TRIES=() LAST=() WHY=() NOW=()
+want() { # SERIAL DELAY WHY [now]: (re)schedule a reconnect check; "now" (the TV announced itself) skips MIN_GAP
+  local at=$(( $(date +%s) + $2 ))
+  [ -n "${4:-}" ] && NOW[$1]=1
+  [ -n "${DUE[$1]:-}" ] && [ "${DUE[$1]}" -le "$at" ] && [ "${TRIES[$1]:-0}" -eq 0 ] && return
+  DUE[$1]=$at; TRIES[$1]=0; WHY[$1]=$3
+}
+run_due() {
+  local s now
+  for s in "${!DUE[@]}"; do
+    now=$(date +%s)
+    [ "${DUE[$s]}" -le "$now" ] || continue
+    if [ -z "${IP[$s]:-}" ] || up "$s"; then
+      [ "${TRIES[$s]:-0}" -gt 0 ] && log "$s: back on ${IP[$s]}:5555 (adb's own retry got there first)"
+      unset 'DUE[$s]' 'TRIES[$s]' 'NOW[$s]'; continue
+    fi
+    if [ -z "${NOW[$s]:-}" ] && [ $(( now - ${LAST[$s]:-0} )) -lt "$MIN_GAP" ]; then DUE[$s]=$(( ${LAST[$s]} + MIN_GAP )); continue; fi
+    [ "${TRIES[$s]}" -eq 0 ] && log "$s: ${WHY[$s]}; reconnecting"
+    LAST[$s]=$now; unset 'NOW[$s]'
+    "$KEEP" "$s"
+    load
+    if up "$s"; then
+      log "$s: back on ${IP[$s]}:5555 ($(( $(date +%s) - now )) s)"
+      unset 'DUE[$s]' 'TRIES[$s]'
+    elif [ $(( TRIES[$s] += 1 )) -ge "$MAX_TRIES" ]; then
+      log "$s: still down after $MAX_TRIES tries; waiting for its next mDNS announce or the sweep"
+      unset 'DUE[$s]' 'TRIES[$s]'
+    else
+      DUE[$s]=$(( $(date +%s) + 15 * 2 ** (TRIES[$s] - 1) ))
+    fi
+  done
+}
+
+load
+log "following mDNS (_adb._tcp, _adb-tls-connect._tcp) and adb track-devices for ${#IP[@]} TVs"
+# The start itself counts as an event: any TV that isn't up gets one round of tries.
+for s in "${!IP[@]}"; do want "$s" 0 "not up at follower start"; done
+exec 3< <(mdns _adb._tcp & mdns _adb-tls-connect._tcp & track & wait)
+
+while :; do
+  next=3600 now=$(date +%s)
+  for s in "${!DUE[@]}"; do t=$(( DUE[$s] - now )); [ "$t" -lt "$next" ] && next=$t; done
+  [ "$next" -lt 0 ] && next=0
+  if [ "$next" -gt 0 ]; then
+    if IFS=' ' read -r -t "$next" -u 3 kind name; then
+      load; s=$(serial_of "$name")
+      if [ -n "$s" ]; then
+        case $kind in
+          mdns) want "$s" 0 "announced $name (mDNS)" now ;;
+          new)  [[ $name == *_adb-tls-connect* ]] && want "$s" 0 "wireless debugging came up ($name)" now ;;
+          gone) [ "$name" = "${IP[$s]}:5555" ] && want "$s" 3 "dropped off adb" ;;
+        esac
+      fi
+    elif [ $? -le 128 ]; then
+      echo "tv-adb-follow: event sources ended" >&2; exit 1
+    fi
+  fi
+  run_due
+done
