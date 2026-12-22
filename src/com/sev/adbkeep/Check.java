@@ -28,7 +28,8 @@ public class Check extends JobService {
   @Override public boolean onStartJob(JobParameters p) {
     new Thread(() -> {
       try {
-        if (Settings.Global.getInt(getContentResolver(), Settings.Global.ADB_ENABLED, 0) != 1) {
+        // HOLD boxes run on wireless debugging only (see Keep): never turn USB debugging on there.
+        if (!Keep.HOLD && Settings.Global.getInt(getContentResolver(), Settings.Global.ADB_ENABLED, 0) != 1) {
           Settings.Global.putInt(getContentResolver(), Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 1);
           Settings.Global.putInt(getContentResolver(), Settings.Global.ADB_ENABLED, 1);
           Log.i(Keep.TAG, "debugging was off; set adb_enabled=1");
@@ -37,8 +38,8 @@ public class Check extends JobService {
       } catch (SecurityException e) {
         Log.e(Keep.TAG, "WRITE_SECURE_SETTINGS not granted", e);
       } catch (InterruptedException ignored) { }
-      if (!Keep.running && !Keep.portOpen(Keep.DEFAULT_PORT)) {
-        Log.i(Keep.TAG, "port " + Keep.DEFAULT_PORT + " not answering; starting the flow");
+      if (!Keep.running && (Keep.HOLD || !Keep.portOpen(Keep.DEFAULT_PORT))) {
+        Log.i(Keep.TAG, "starting the flow");
         try {
           startForegroundService(new Intent(this, Keep.class));
         } catch (RuntimeException e) {

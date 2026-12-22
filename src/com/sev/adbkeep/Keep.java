@@ -26,11 +26,18 @@ import java.net.Socket;
  * Wi-Fi unless something asks for it, so this service holds a Wi-Fi network request (Ethernet
  * stays the default route) and turns wireless debugging on. Once the fixed port answers on
  * loopback (the host ran `adb tcpip PORT`), it lets Wi-Fi go and stops.
+ *
+ * HOLD boxes are the exception: there USB debugging (adb_enabled=1) at boot forces the only USB port
+ * into device mode, which kills a USB Ethernet adapter. On those it keeps Wi-Fi and wireless debugging
+ * on for good and keeps USB debugging off.
  */
 public class Keep extends Service {
   static final String TAG = "AdbKeep";
   static final int DEFAULT_PORT = 5555;
   static final long TICK_MS = 10_000;
+  static final long HOLD_TICK_MS = 60_000;
+  // onn 4K Plus: boots with otg_device=1 / crg_force_device_mode=1 when adb_enabled was 1.
+  static final boolean HOLD = "coffey".equals(android.os.Build.DEVICE);
 
   final Handler h = new Handler(Looper.getMainLooper());
   ConnectivityManager cm;
@@ -91,7 +98,7 @@ public class Keep extends Service {
   }
 
   void step(boolean open) {
-    if (open) {
+    if (open && !HOLD) {
       Log.i(TAG, "port " + port + " is up; releasing wifi and stopping");
       finish();
       return;
@@ -111,6 +118,15 @@ public class Keep extends Service {
         if (Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0) != 1) {
           Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
           Log.i(TAG, "set adb_wifi_enabled=1");
+        } else if (HOLD && open) {
+          // Wireless debugging alone keeps adbd up, so USB debugging can go off before the next boot.
+          if (Settings.Global.getInt(getContentResolver(), Settings.Global.ADB_ENABLED, 0) != 0) {
+            Settings.Global.putInt(getContentResolver(), Settings.Global.ADB_ENABLED, 0);
+            Log.i(TAG, "set adb_enabled=0 so the USB port boots in host mode");
+          }
+          releaseWakeLock();
+          h.postDelayed(this::tick, HOLD_TICK_MS);
+          return;
         }
       } catch (SecurityException e) {
         Log.e(TAG, "WRITE_SECURE_SETTINGS not granted", e);

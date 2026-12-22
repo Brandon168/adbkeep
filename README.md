@@ -27,6 +27,13 @@ until its next maintenance window (up to ~6 h), so the flow requests a scan ever
 location grants above; only used to request scans). On an asleep wired box, recovery can wait for that window or for the TV to turn on.
 The app has no UI, no launcher entry and nothing that keeps running.
 
+### Boxes where USB debugging breaks USB Ethernet
+
+On the onn 4K Plus (device `coffey`), booting with USB debugging on forces its only USB port into device
+mode, so a USB Ethernet adapter isn't detected at all (kernel log: `crg_force_device_mode is 1`). There the app
+keeps the Wi-Fi request and wireless debugging on permanently and turns USB debugging off. Ethernet stays the
+default route. If Wi-Fi is down, adb is unreachable until it returns; the app won't turn USB debugging back on.
+
 ## Requirements
 
 - Android 11+ (Wireless debugging), with a saved Wi-Fi network the box can join.
