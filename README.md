@@ -34,6 +34,12 @@ mode, so a USB Ethernet adapter isn't detected at all (kernel log: `crg_force_de
 keeps the Wi-Fi request and wireless debugging on permanently and turns USB debugging off. Ethernet stays the
 default route. If Wi-Fi is down, adb is unreachable until it returns; the app won't turn USB debugging back on.
 
+## Host script
+
+`host/tv-adb-keep` reconnects the boxes from the host (`host/tv-adb-follow` on events, a 15 min `--sweep` timer as backup).
+While adb is up it keeps `adb_allowed_connection_time` at 0, so the host key can't lapse. If a box answers ping but has had
+no adb for 24 h, the sweep sends one `sev --fyi` notice per outage (no endpoint, or our key refused). Test: `test/tv-adb-keep-test.sh`.
+
 ## Requirements
 
 - Android 11+ (Wireless debugging), with a saved Wi-Fi network the box can join.

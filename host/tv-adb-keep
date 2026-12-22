@@ -11,10 +11,17 @@
 # no tcpip, so no authorization prompt on it). A reconnect holds the TV shared for its own duration, so an exclusive
 # taker that arrives meanwhile is refused instead of racing the tcpip switch. If the lease check itself fails, the
 # TV is left alone and the line says so.
+# A TV that answers ping but has had no adb for 24 h gets the owner ONE notice per outage from the sweep (`sev --fyi`,
+# quiet hours apply), saying whether there is no endpoint or our key is refused; state: ~/.local/state/tv-adb-keep/SERIAL.
+# While adb is up, adb_allowed_connection_time is kept at 0 so this host's key can't lapse through disuse.
 set -uo pipefail
 ADB=${ADB:-adb}
 CONF=${TV_ADB_KEEP_DEVICES:-$HOME/.config/tv-adb-keep/devices}
 PORT=5555
+PING=${PING:-ping}
+SEV=${SEV:-$HOME/.local/bin/sev}
+STATE=${TV_ADB_KEEP_STATE:-$HOME/.local/state/tv-adb-keep}
+NOTIFY_AFTER=86400
 NODE=$(command -v node || echo "$HOME/.local/bin/node")
 # The lease CLI: an explicit override, else sev-live's once it carries the generic book, else the staged copy of it.
 LEASE_CLI=${SEV_DEVICE_LEASE_CLI:-$HOME/code/sev-live/scripts/device-lease.ts}
@@ -25,6 +32,9 @@ SWEEP=0
 [ "${1:-}" = --sweep ] && { SWEEP=1; shift; }
 ONLY=" $* "   # serials to work on (empty: every TV in the devices file)
 FIXED=0       # set when this TV's reconnect brought fixed-port adb back
+WHY=""        # set when a reconnect ran and failed: which case it is
+NO_ENDPOINT="no wireless-debugging endpoint"
+REFUSED="an endpoint that refuses our key (needs pairing at the TV)"
 log() { echo "$*"; }
 lease() { "$NODE" "$LEASE_CLI" "$@" </dev/null; }
 
@@ -63,23 +73,70 @@ advertised() {
 moved() {
   sed -i "s/^$serial[[:space:]][[:space:]]*[0-9.][0-9.]*/$serial ${1%:*}/" "$CONF"
   log "$serial: moved $target -> $1 (devices file updated)"
+  target=$1
+}
+
+# adb connect, keeping its answer. A TV that refuses our key still accepts the TCP connection, so adb names no network
+# error; a closed or stale port does.
+try_connect() { CONNECT_OUT=$(timeout 8 "$ADB" 9>&- connect "$1" 2>&1); }
+refused_key() {
+  case "$CONNECT_OUT" in
+    *"Connection refused"*|*"No route to host"*|*"timed out"*|*"unreachable"*) return 1 ;;
+    *"failed to authenticate"*|*"failed to connect"*|*"connected to"*) return 0 ;;   # "connected" but not up = unauthorized
+  esac
+  return 1
+}
+
+# adb is up: end any outage, and make sure this host's key never expires from disuse.
+adb_ok() {
+  local v
+  rm -f "$STATE/$serial"
+  v=$(timeout 8 "$ADB" 9>&- -s "$target" shell settings get global adb_allowed_connection_time </dev/null 2>/dev/null | tr -d '\r') || return 0
+  [ -z "$v" ] || [ "$v" = 0 ] && return 0
+  timeout 8 "$ADB" 9>&- -s "$target" shell settings put global adb_allowed_connection_time 0 </dev/null >/dev/null 2>&1 &&
+    log "$serial: set adb_allowed_connection_time 0 (was $v)"
+}
+
+# Sweep only, after a failed reconnect. A TV that doesn't answer ping (off or unplugged) is never reported.
+outage() {
+  local now since="" told="" f="$STATE/$serial" text
+  "$PING" -n -c 3 -W 2 "${target%:*}" >/dev/null 2>&1 9>&- || return 0
+  now=$(date +%s)
+  [ -f "$f" ] && read -r since told < "$f"
+  [[ "$since" =~ ^[0-9]+$ ]] || { since=$now; told=""; }
+  mkdir -p "$STATE"
+  if [ -z "$told" ] && [ $((now - since)) -ge "$NOTIFY_AFTER" ]; then
+    text="${name:-TV $serial} (${target%:*}) answers ping but has had no adb for $(((now - since) / 3600)) h: $WHY."
+    if env -u SEV_CONVERSATION -u SEV_WORKER_CONVERSATION timeout 60 "$SEV" --fyi "$text" --key "tv-adb-keep:$serial:$since" </dev/null 9>&-; then
+      told=told
+      log "$serial: owner told: $text"
+    else
+      log "<4>$serial: owner notice failed; the next sweep retries"
+    fi
+  fi
+  echo "$since $told" > "$f"
 }
 
 # The reconnect steps. Only ever run under this TV's shared hold (see reconnect).
 reconnect_steps() {
-  local tls ep alt _
-  timeout 8 "$ADB" 9>&- connect "$target" >/dev/null 2>&1
+  local tls ep alt _ refused=0
+  try_connect "$target"
   up "$target" && { log "$serial: reconnected $target"; FIXED=1; return 0; }
+  refused_key && refused=1
   alt=$(advertised) && { moved "$alt"; FIXED=1; return 0; }
 
   # Fixed port is down (reboot): look for the helper's wireless-debugging endpoint.
   tls=$("$ADB" 9>&- devices | awk -v p="adb-$serial-" 'index($1, p) == 1 && $1 ~ /_adb-tls-connect/ && $2 == "device" {print $1; exit}')
   if [ -z "$tls" ]; then
     ep=$(timeout 8 "$ADB" 9>&- mdns services 2>/dev/null | awk -v p="adb-$serial-" 'index($1, p) == 1 && $2 ~ /_adb-tls-connect/ {print $3; exit}')
-    [ -n "$ep" ] && timeout 8 "$ADB" 9>&- connect "$ep" >/dev/null 2>&1 && up "$ep" && tls=$ep
+    if [ -n "$ep" ]; then
+      try_connect "$ep"
+      if up "$ep"; then tls=$ep; elif refused_key; then refused=1; fi
+    fi
   fi
   if [ -z "$tls" ]; then
-    log "$serial: unreachable (no $target, no wireless-debugging endpoint)"
+    WHY=$NO_ENDPOINT; [ "$refused" = 1 ] && WHY=$REFUSED
+    log "$serial: unreachable (no $target, $WHY)"
     return 0
   fi
   timeout 15 "$ADB" 9>&- -s "$tls" tcpip "$PORT" >/dev/null 2>&1
@@ -92,7 +149,10 @@ reconnect_steps() {
     log "$serial: switched $tls -> $target"; FIXED=1
   else
     # The wired IP may have changed: use whatever the TV advertises for fixed-port adb.
-    alt=$(advertised) && { moved "$alt"; FIXED=1; } || log "$serial: switched $tls to tcpip, but no fixed-port endpoint answered"
+    if alt=$(advertised); then moved "$alt"; FIXED=1; else
+      WHY="wireless debugging connects but port $PORT does not come up"
+      log "$serial: switched $tls to tcpip, but no fixed-port endpoint answered"
+    fi
   fi
 }
 
@@ -119,13 +179,16 @@ reconnect() {
 exec 9>"${TV_ADB_KEEP_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/tv-adb-keep.lock}"
 flock -w 300 9 || { echo "tv-adb-keep: another run held the lock for 5 min; skipped" >&2; exit 0; }
 
-while read -r serial ip _; do
+while read -r serial ip name; do
+  name=${name#\#}; name=${name# }
   [ -z "${serial:-}" ] || [ "${serial:0:1}" = "#" ] && continue
   [ "$ONLY" = "  " ] || [[ "$ONLY" == *" $serial "* ]] || continue
   target="$ip:$PORT"
   exclusive_hold; held=$?
   if [ "$held" -eq 0 ]; then log "$HELD; not touched"; continue; fi
   if [ "$held" -eq 2 ]; then log "$serial: lease check failed, not touched: $HELD"; continue; fi
-  up "$target" && continue
+  up "$target" && { adb_ok; continue; }
+  WHY="" FIXED=0
   reconnect
+  if [ "$FIXED" = 1 ]; then adb_ok; elif [ "$SWEEP" = 1 ] && [ -n "$WHY" ]; then outage; fi
 done < "$CONF"
