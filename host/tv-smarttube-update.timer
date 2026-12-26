@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly SmartTube beta check for the family TVs
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

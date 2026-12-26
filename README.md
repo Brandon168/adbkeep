@@ -40,6 +40,13 @@ default route. If Wi-Fi is down, adb is unreachable until it returns; the app wo
 While adb is up it keeps `adb_allowed_connection_time` at 0, so the host key can't lapse. If a box answers ping but has had
 no adb for 24 h, the sweep sends one `sev --fyi` notice per outage (no endpoint, or our key refused). Test: `test/tv-adb-keep-test.sh`.
 
+## SmartTube beta updates
+
+`host/tv-smarttube-update` (hourly `tv-smarttube-update.timer`, no model) installs the newest SmartTube beta from GitHub,
+sha256-checked, on each TV that already has it, when nothing is playing and it is not the app on screen.
+`--check` is read-only. Test: `test/tv-smarttube-update-test.sh`. Install: symlink it into `~/assistant/scripts/` and
+enable the timer like the units above.
+
 ## Requirements
 
 - Android 11+ (Wireless debugging), with a saved Wi-Fi network the box can join.

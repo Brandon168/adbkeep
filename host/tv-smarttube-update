@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Keep SmartTube beta current on the family TVs. No model calls.
+
+Source: the newest yuliskov/SmartTube GitHub release that carries beta APKs, checked against GitHub's sha256.
+TVs: ~/.config/tv-adb-keep/devices, plus sevd's home.tv.rooms that have no serial there (both follow config).
+A TV is updated only if it already has SmartTube beta, is older, has nothing playing, and is asleep or showing
+another app (read twice); otherwise it waits for the next run. A failed install sends the owner one notice per TV and version.
+
+  tv-smarttube-update           update what is idle
+  tv-smarttube-update --check   read-only: what each TV has and would get
+"""
+import hashlib, json, os, re, subprocess, sys, time, urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+env = os.environ.get
+ADB = env("ADB", str(HOME / ".local/bin/adb"))
+SEV = env("SEV", str(HOME / ".local/bin/sev"))
+NODE = env("NODE", str(HOME / ".local/bin/node"))
+LEASE = env("SEV_DEVICE_LEASE_CLI", str(HOME / "code/sev-live/scripts/device-lease.ts"))
+DEVICES = Path(env("TV_ADB_KEEP_DEVICES", HOME / ".config/tv-adb-keep/devices"))
+CONFIG = Path(env("SEV_CONFIG", HOME / ".config/sev/config.json"))
+CACHE = Path(env("TV_SMARTTUBE_CACHE", HOME / ".cache/tv-smarttube"))
+RELEASES = env("TV_SMARTTUBE_RELEASES", "https://api.github.com/repos/yuliskov/SmartTube/releases?per_page=30")
+SETTLE = float(env("TV_SMARTTUBE_SETTLE", "10"))
+PKG = "org.smarttube.beta"
+ASSET = re.compile(r"SmartTube_beta_(\d+(?:\.\d+)*)_(armeabi-v7a|arm64-v8a)\.apk")
+
+
+def version(text):
+    return tuple(int(n) for n in text.split("."))
+
+
+def run(*args, timeout=30):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return 124, "timed out"
+    return p.returncode, (p.stdout + p.stderr).replace("\r", "").strip()
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "tv-smarttube-update"})
+    return urllib.request.urlopen(req, timeout=120).read()
+
+
+def latest():
+    """(version, {abi: asset}) of the newest release with beta APKs."""
+    found = []
+    for release in json.loads(fetch(RELEASES)):
+        if release.get("draft"):
+            continue
+        for asset in release.get("assets", []):
+            m = ASSET.fullmatch(asset["name"])
+            if m:
+                found.append((version(m[1]), m[1], m[2], asset))
+    if not found:
+        sys.exit("no SmartTube beta APK in the GitHub releases")
+    top = max(f[0] for f in found)
+    return next(f[1] for f in found if f[0] == top), {f[2]: f[3] for f in found if f[0] == top}
+
+
+def download(asset):
+    want = (asset.get("digest") or "").removeprefix("sha256:")
+    if not want:
+        sys.exit(f"{asset['name']}: GitHub gives no sha256; not installing it")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    path = CACHE / asset["name"]
+    if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == want:
+        return path
+    data = fetch(asset["browser_download_url"])
+    if hashlib.sha256(data).hexdigest() != want:
+        sys.exit(f"{asset['name']}: sha256 mismatch; not installing it")
+    path.write_bytes(data)
+    return path
+
+
+def tvs():
+    """[(name, ip:5555)]"""
+    out, serials = [], set()
+    for line in DEVICES.read_text().splitlines():
+        body, _, comment = line.partition("#")
+        if len(body.split()) == 2:
+            serial, ip = body.split()
+            serials.add(serial)
+            out.append((comment.strip() or serial, f"{ip}:5555"))
+    rooms = json.loads(CONFIG.read_text()).get("home", {}).get("tv", {}).get("rooms", []) if CONFIG.exists() else []
+    for room in rooms:
+        if room.get("adb") and room.get("serial") not in serials and room["adb"] not in {t for _, t in out}:
+            out.append((f"{room['name']} TV", room["adb"]))
+    return out
+
+
+def shell(tv, command):
+    return run(ADB, "-s", tv, "shell", command)[1]
+
+
+def installed(tv):
+    m = re.search(r"versionName=(\S+)", shell(tv, f"dumpsys package {PKG}"))
+    return m[1] if m else None
+
+
+def idle(tv):
+    """Nothing playing, and the TV is asleep or showing some other app (so the install is invisible)."""
+    for attempt in (1, 2):
+        power = shell(tv, "dumpsys power")
+        media = shell(tv, "dumpsys media_session")
+        if not media or "PLAYING(3)" in media:
+            return False
+        if not re.search(r"mWakefulness=(Asleep|Dozing)", power):
+            front = re.search(r"(?:topResumedActivity|mResumedActivity)[=:].*", shell(tv, "dumpsys activity activities"))
+            if not front or PKG in front[0]:
+                return False
+        if attempt == 1:
+            time.sleep(SETTLE)
+    return True
+
+
+def update(name, tv, check_only, target, assets):
+    run(ADB, "connect", tv, timeout=8)
+    if run(ADB, "-s", tv, "get-state", timeout=8) != (0, "device"):
+        return "offline"
+    have = installed(tv)
+    if not have:
+        return "no SmartTube beta found; left alone"
+    if version(have) >= version(target):
+        return f"current ({have})"
+    abis = shell(tv, "getprop ro.product.cpu.abilist").split(",")
+    abi = next((a for a in abis if a in assets), None)
+    if not abi:
+        return fail(name, tv, target, f"no APK for {abis}")
+    if check_only:
+        return f"{have} -> {target} pending ({'idle' if idle(tv) else 'in use'})"
+    apk = download(assets[abi])
+    code, lease = run(NODE, LEASE, "take", tv, "--pid", str(os.getpid()), "--job", "tv-smarttube-update")
+    if code:
+        return f"waiting, TV held: {lease}"
+    try:
+        if not idle(tv):
+            return f"waiting, in use (still {have})"
+        out = run(ADB, "-s", tv, "install", "-r", str(apk), timeout=300)[1]
+        after = installed(tv)
+        if after == target:
+            return f"updated {have} -> {after}"
+        return fail(name, tv, target, f"install left {after}: {out.splitlines()[-1] if out else 'no output'}")
+    finally:
+        run(NODE, LEASE, "release", tv, lease.splitlines()[-1])
+
+
+def fail(name, tv, target, why):
+    run(SEV, "--fyi", f"SmartTube {target} didn't install on {name}: {why[:200]}", "--key", f"tv-smarttube:{tv}:{target}")
+    return f"FAILED {why}"
+
+
+def main():
+    check_only = "--check" in sys.argv[1:]
+    target, assets = latest()
+    print(f"latest beta: {target}")
+    for name, tv in tvs():
+        print(f"{name} ({tv}): {update(name, tv, check_only, target, assets)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

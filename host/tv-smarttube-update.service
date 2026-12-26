@@ -1,0 +1,8 @@
+[Unit]
+Description=Update SmartTube beta on idle family TVs
+
+[Service]
+Type=oneshot
+ExecStart=%h/assistant/scripts/tv-smarttube-update
+TimeoutStartSec=30min
+Nice=10
